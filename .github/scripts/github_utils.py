@@ -1,7 +1,8 @@
+import os
 import subprocess
 import time
 
-REPO_NAME = "keiyoushi/extensions"
+REPO_NAME = os.environ.get("STORE_REPO", "keiyoushi/extensions")
 RETRY_ATTEMPTS = 4
 RETRY_BASE_DELAY = 60
 

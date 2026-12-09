@@ -3,6 +3,7 @@ import hashlib
 import html
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -169,16 +170,23 @@ final_extensions.extend(
 final_extensions.extend(ext for ext, _, _, _ in new_extensions)
 final_extensions.sort(key=lambda ext: ext.packageName)
 
+# Forks publishing their own store override these; an empty discord or icon URL is left out.
 index = index_pb2.Index(
-    name="Keiyoushi",
-    badgeLabel="KEI",
-    signingKey="9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2",
+    name=os.environ.get("STORE_NAME", "Keiyoushi"),
+    badgeLabel=os.environ.get("STORE_BADGE", "KEI"),
+    signingKey=os.environ.get(
+        "STORE_SIGNING_KEY",
+        "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2",
+    ),
     contact=index_pb2.Contact(
-        website="https://keiyoushi.github.io",
-        discord="https://discord.gg/3FbCpdKbdY",
+        website=os.environ.get("STORE_WEBSITE", "https://keiyoushi.github.io"),
+        discord=os.environ.get("STORE_DISCORD", "https://discord.gg/3FbCpdKbdY") or None,
     ),
     extensionList=index_pb2.ExtensionList(extensions=final_extensions),
-    iconUrl="https://keiyoushi.github.io/android-chrome-192x192.png",
+    iconUrl=os.environ.get(
+        "STORE_ICON_URL", "https://keiyoushi.github.io/android-chrome-192x192.png"
+    )
+    or None,
 )
 
 with REPO_DIR.joinpath("index.json").open("w", encoding="utf-8") as f:
