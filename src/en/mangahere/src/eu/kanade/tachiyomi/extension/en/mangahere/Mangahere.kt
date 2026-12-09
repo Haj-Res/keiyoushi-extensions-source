@@ -1,6 +1,5 @@
 package eu.kanade.tachiyomi.extension.en.mangahere
 
-import app.cash.quickjs.QuickJs
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
@@ -27,10 +26,13 @@ import kotlin.time.Duration.Companion.seconds
 
 @Source
 abstract class Mangahere : KeiSource() {
+    private val mobileUrl = "https://m.mangahere.cc"
+
     override fun OkHttpClient.Builder.configureClient() = apply {
         addCookie("isAdult" to "1")
+        addCookie({ mobileUrl.toHttpUrl().host }, "isAdult" to "1")
         rateLimit(1, 2.seconds) {
-            it.host == baseUrl.toHttpUrl().host && !it.encodedPath.endsWith("/chapterfun.ashx")
+            it.host == baseUrl.toHttpUrl().host || it.host == mobileUrl.toHttpUrl().host
         }
     }
 
@@ -222,150 +224,15 @@ abstract class Mangahere : KeiSource() {
 
     // Pages
 
+    // The desktop reader builds image URLs in obfuscated JS; the mobile roll view lists every page as plain HTML.
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
-        val bar = document.select("script[src*=chapter_bar]")
+        val chapterPath = chapter.url.substringBeforeLast("/").replaceFirst("/manga/", "/roll_manga/")
+        val pageHeaders = headers.newBuilder().set("Referer", "$mobileUrl/").build()
+        val document = client.get("$mobileUrl$chapterPath/", pageHeaders, Fetch.DOCUMENT).asJsoup()
 
-        // if-branch is for webtoon reader, else is for page-by-page
-        return if (bar.isNotEmpty()) {
-            val script = document.select("script:containsData(function(p,a,c,k,e,d))").html().removePrefix("eval")
-            val deobfuscatedScript = QuickJs.create().use { it.evaluate(script).toString() }
-            val urls = deobfuscatedScript.substringAfter("newImgs=['").substringBefore("'];").split("','")
-
-            urls.mapIndexed { index, s -> Page(index, imageUrl = "https:$s") }
-        } else {
-            val html = document.html()
-            val link = document.location()
-
-            val secretKey = QuickJs.create().use { extractSecretKey(html, it) }
-
-            val chapterIdStartLoc = html.indexOf("chapterid")
-            val chapterId = html.substring(
-                chapterIdStartLoc + 11,
-                html.indexOf(";", chapterIdStartLoc),
-            ).trim()
-
-            val chapterPagesElement = document.selectFirst(".pager-list-left > span")!!
-            val pagesLinksElements = chapterPagesElement.select("a")
-            val pagesNumber = pagesLinksElements[pagesLinksElements.size - 2].attr("data-page").toInt()
-
-            val pageBase = link.substring(0, link.lastIndexOf("/"))
-            IntRange(1, pagesNumber).map { page ->
-                val pageUrl = "$pageBase/chapterfun.ashx".toHttpUrl().newBuilder()
-                    .addQueryParameter("cid", chapterId)
-                    .addQueryParameter("page", page.toString())
-                    .addQueryParameter("key", secretKey)
-                    .fragment(link)
-                    .build()
-
-                Page(page - 1, url = pageUrl.toString())
-            }
+        return document.select("#viewer img").mapIndexed { index, img ->
+            Page(index, imageUrl = img.absUrl("data-original"))
         }
-            .dropLastIfBroken()
-    }
-
-    /*
-        function to drop last imageUrl if it's broken/unneccesary, working imageUrls are incremental (e.g. t001, t002, etc); if the difference between
-        the last two isn't 1 or doesn't have an Int at the end of the last imageUrl's filename, drop last Page
-     */
-    private suspend fun List<Page>.dropLastIfBroken(): List<Page> {
-        if (size < 2) return this
-
-        val resolvedPages = mapIndexed { index, page ->
-            if (index < lastIndex - 1 || page.imageUrl != null) {
-                page
-            } else {
-                page.apply { imageUrl = getImageUrl(this) }
-            }
-        }
-        val pageNumbers = resolvedPages.takeLast(2).map { page ->
-            page.imageUrl
-                ?.substringBeforeLast(".")
-                ?.substringAfterLast("/")
-                ?.takeLast(2)
-                ?.toIntOrNull()
-                ?: return resolvedPages.dropLast(1)
-        }
-
-        return if (
-            pageNumbers[1] - pageNumbers[0] == 1 ||
-            (pageNumbers[0] == 0 && pageNumbers[1] == 99)
-        ) {
-            resolvedPages
-        } else {
-            resolvedPages.dropLast(1)
-        }
-    }
-
-    override suspend fun getImageUrl(page: Page): String {
-        val pageUrl = page.url.toHttpUrl()
-        val referer = pageUrl.fragment ?: error("Missing chapter referer")
-        val requestUrl = pageUrl.newBuilder().fragment(null).build()
-        val pageHeaders = headers.newBuilder()
-            .set("Referer", referer)
-            .set("Accept-Language", "en-US,en;q=0.9")
-            .set("X-Requested-With", "XMLHttpRequest")
-            .build()
-
-        var responseText: String
-        for (attempt in 0..2) {
-            val url = if (attempt == 0) {
-                requestUrl
-            } else {
-                requestUrl.newBuilder().setQueryParameter("key", "").build()
-            }
-            responseText = client.get(url, pageHeaders, Fetch.XHR).use { it.body.string() }
-            if (responseText.isNotEmpty()) {
-                return parseImageUrl(responseText)
-            }
-        }
-
-        error("Empty image response")
-    }
-
-    private fun parseImageUrl(responseText: String): String {
-        val deobfuscatedScript = QuickJs.create().use {
-            it.evaluate(responseText.removePrefix("eval")).toString()
-        }
-
-        val baseLinkStart = deobfuscatedScript.indexOf("pix=")
-            .takeIf { it >= 0 }
-            ?.plus(5)
-            ?: error("Missing image host")
-        val baseLinkEnd = deobfuscatedScript.indexOf(";", baseLinkStart)
-            .takeIf { it > baseLinkStart }
-            ?.minus(1)
-            ?: error("Invalid image host")
-        val baseLink = deobfuscatedScript.substring(baseLinkStart, baseLinkEnd)
-
-        val imageLinkStart = deobfuscatedScript.indexOf("pvalue=")
-            .takeIf { it >= 0 }
-            ?.plus(9)
-            ?: error("Missing image path")
-        val imageLinkEnd = deobfuscatedScript.indexOf('"', imageLinkStart)
-            .takeIf { it > imageLinkStart }
-            ?: error("Invalid image path")
-        val imageLink = deobfuscatedScript.substring(imageLinkStart, imageLinkEnd)
-
-        return "https:$baseLink$imageLink"
-    }
-
-    private fun extractSecretKey(html: String, quickJs: QuickJs): String {
-        val secretKeyScriptLocation = html.indexOf("eval(function(p,a,c,k,e,d)")
-        val secretKeyScriptEndLocation = html.indexOf("</script>", secretKeyScriptLocation)
-        val secretKeyScript = html.substring(secretKeyScriptLocation, secretKeyScriptEndLocation).removePrefix("eval")
-
-        val secretKeyDeobfuscatedScript = quickJs.evaluate(secretKeyScript).toString()
-
-        val secretKeyStartLoc = secretKeyDeobfuscatedScript.indexOf("'")
-        val secretKeyEndLoc = secretKeyDeobfuscatedScript.indexOf(";")
-
-        val secretKeyResultScript = secretKeyDeobfuscatedScript.substring(
-            secretKeyStartLoc,
-            secretKeyEndLoc,
-        )
-
-        return quickJs.evaluate(secretKeyResultScript).toString()
     }
 
     override fun getFilterList(data: JsonElement?) = FilterList(
